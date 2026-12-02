@@ -89,11 +89,21 @@ jobs:
       - name: Deploy vLLM v0.34.0 on CPU
         run: |
           kubectl apply -f hack/evidence-3699/vllm-cpu.yaml
-          kubectl rollout status deploy/deepseek-r1-distill-llama-8b --timeout=25m || {
-            kubectl get events --sort-by=.lastTimestamp | tail -30
-            kubectl logs -l model.aibrix.ai/name=deepseek-r1-distill-llama-8b --tail=60
-            exit 1
-          }
+          sel=model.aibrix.ai/name=deepseek-r1-distill-llama-8b
+          for _ in $(seq 1 150); do
+            ready=$(kubectl get deploy deepseek-r1-distill-llama-8b -o jsonpath='{.status.readyReplicas}')
+            [ "${ready:-0}" = 2 ] && { kubectl get pods -l $sel -o wide; exit 0; }
+            restarts=$(kubectl get pods -l $sel -o jsonpath='{range .items[*]}{.status.containerStatuses[0].restartCount}{"\n"}{end}' | sort -n | tail -1)
+            if [ "${restarts:-0}" -ge 2 ]; then
+              kubectl get pods -l $sel -o wide
+              pod=$(kubectl get pods -l $sel -o jsonpath='{.items[0].metadata.name}')
+              kubectl logs "$pod" --previous --tail=120
+              exit 1
+            fi
+            sleep 10
+          done
+          kubectl get events --sort-by=.lastTimestamp | tail -30
+          exit 1
 
       - name: "Phase 1: AIBrix main, gpu_cache_usage_perc"
         run: hack/evidence-3699/phase.sh 1-main-gpu_cache_usage_perc gpu_cache_usage_perc

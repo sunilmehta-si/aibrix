@@ -19,6 +19,11 @@ spec:
       labels:
         model.aibrix.ai/name: deepseek-r1-distill-llama-8b
     spec:
+      volumes:
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
       containers:
         - name: vllm-openai
           image: vllm/vllm-openai-cpu:v0.34.0-x86_64
@@ -41,6 +46,9 @@ spec:
           env:
             - name: VLLM_CPU_KVCACHE_SPACE
               value: "1"
+          volumeMounts:
+            - name: dshm
+              mountPath: /dev/shm
           ports:
             - containerPort: 8000
               protocol: TCP
