@@ -89,7 +89,11 @@ jobs:
       - name: Deploy vLLM v0.34.0 on CPU
         run: |
           kubectl apply -f hack/evidence-3699/vllm-cpu.yaml
-          kubectl rollout status deploy/deepseek-r1-distill-llama-8b --timeout=25m
+          kubectl rollout status deploy/deepseek-r1-distill-llama-8b --timeout=25m || {
+            kubectl get events --sort-by=.lastTimestamp | tail -30
+            kubectl logs -l model.aibrix.ai/name=deepseek-r1-distill-llama-8b --tail=60
+            exit 1
+          }
 
       - name: "Phase 1: AIBrix main, gpu_cache_usage_perc"
         run: hack/evidence-3699/phase.sh 1-main-gpu_cache_usage_perc gpu_cache_usage_perc
@@ -112,6 +116,8 @@ jobs:
         if: failure()
         run: |
           kubectl get pods -A -o wide || true
+          kubectl describe node | sed -n '/Allocated resources/,/Events/p' || true
+          kubectl get events -A --sort-by=.lastTimestamp | tail -40 || true
           kubectl describe pods -l model.aibrix.ai/name=deepseek-r1-distill-llama-8b | tail -60 || true
           kubectl logs -l model.aibrix.ai/name=deepseek-r1-distill-llama-8b --tail=80 || true
           kubectl -n aibrix-system logs deploy/aibrix-controller-manager --tail=80 || true
