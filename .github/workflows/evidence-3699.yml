@@ -1,0 +1,125 @@
+# Cluster evidence for #3699, run on the contributor's fork. Not part of the PR.
+# A PodAutoscaler from samples/autoscaling/apa.yaml against vLLM v0.34.0 on kind:
+#   1. AIBrix main (BEFORE_SHA), targetMetric gpu_cache_usage_perc
+#   2. this branch's controller, targetMetric gpu_cache_usage_perc
+#   3. this branch's controller, targetMetric kv_cache_usage_perc
+name: Evidence for 3699
+
+on:
+  push:
+    branches: [evidence/3699-kind]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      BEFORE_SHA: 17873e167208ba1607590a86e6b82017a668db22
+      KIND_NODE_IMAGE: kindest/node:v1.34.11@sha256:44e222ee2132dab25ff87301682f89eb82c7880ea3a1bf543bfe9708fd08d67d
+      OUT: /tmp/evidence
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /opt/google/chrome /opt/microsoft/msedge /opt/microsoft/powershell /opt/pipx \
+            /usr/lib/mono /usr/local/julia* /usr/local/lib/android /usr/local/lib/node_modules \
+            /usr/local/share/chromium /usr/local/share/powershell /usr/share/dotnet /usr/share/swift
+          df -h /
+          nproc; free -g; grep -o -m1 -w -E 'avx512f|avx2' /proc/cpuinfo | sort -u
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build controller-manager from this branch
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: build/container/Dockerfile
+          tags: aibrix/controller-manager:pr
+          load: true
+
+      - name: Build gateway-plugins from this branch
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: build/container/Dockerfile.gateway
+          tags: aibrix/gateway-plugins:pr
+          load: true
+
+      - name: Install kind and kustomize
+        run: |
+          mkdir -p /tmp/tools
+          curl -sSLo /tmp/tools/kind https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
+          curl -sSL https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize/v5.4.3/kustomize_v5.4.3_linux_amd64.tar.gz | tar -xz -C /tmp/tools/
+          chmod +x /tmp/tools/kind /tmp/tools/kustomize
+          sudo cp /tmp/tools/kind /tmp/tools/kustomize /usr/local/bin/
+          kind version; kustomize version
+
+      - name: Create kind cluster and load images
+        run: |
+          set -euo pipefail
+          kind create cluster --name evidence --image "${KIND_NODE_IMAGE}" --config hack/evidence-3699/kind-config.yaml
+          for image in controller-manager gateway-plugins metadata-service runtime; do
+            docker pull "aibrix/${image}:${BEFORE_SHA}"
+            docker tag "aibrix/${image}:${BEFORE_SHA}" "aibrix/${image}:nightly"
+            kind load docker-image "aibrix/${image}:${BEFORE_SHA}" "aibrix/${image}:nightly" --name evidence
+          done
+          kind load docker-image aibrix/controller-manager:pr aibrix/gateway-plugins:pr --name evidence
+          docker pull vllm/vllm-openai-cpu:v0.34.0-x86_64
+          kind load docker-image vllm/vllm-openai-cpu:v0.34.0-x86_64 --name evidence
+          docker image prune -af >/dev/null; df -h /
+
+      - name: Deploy AIBrix main
+        run: |
+          set -euo pipefail
+          kubectl apply -k config/dependency --server-side
+          kubectl apply -k config/crd --server-side
+          cd config/default
+          kustomize edit set image controller=aibrix/controller-manager:${BEFORE_SHA}
+          kustomize edit set image gateway-plugins=aibrix/gateway-plugins:${BEFORE_SHA}
+          kustomize edit set image metadata-service=aibrix/metadata-service:${BEFORE_SHA}
+          cd "${GITHUB_WORKSPACE}"
+          kubectl apply -k config/default
+          kubectl -n aibrix-system rollout status deploy/aibrix-controller-manager --timeout=10m
+
+      - name: Deploy vLLM v0.34.0 on CPU
+        run: |
+          kubectl apply -f hack/evidence-3699/vllm-cpu.yaml
+          kubectl rollout status deploy/deepseek-r1-distill-llama-8b --timeout=25m
+
+      - name: "Phase 1: AIBrix main, gpu_cache_usage_perc"
+        run: hack/evidence-3699/phase.sh 1-main-gpu_cache_usage_perc gpu_cache_usage_perc
+
+      - name: Switch to this branch's controller and gateway
+        run: |
+          set -euo pipefail
+          kubectl -n aibrix-system set image deploy/aibrix-controller-manager manager=aibrix/controller-manager:pr
+          kubectl -n aibrix-system set image deploy/aibrix-gateway-plugins gateway-plugin=aibrix/gateway-plugins:pr
+          kubectl -n aibrix-system rollout status deploy/aibrix-controller-manager --timeout=10m
+          kubectl -n aibrix-system rollout status deploy/aibrix-gateway-plugins --timeout=10m
+
+      - name: "Phase 2: this branch, gpu_cache_usage_perc"
+        run: hack/evidence-3699/phase.sh 2-fix-gpu_cache_usage_perc gpu_cache_usage_perc
+
+      - name: "Phase 3: this branch, kv_cache_usage_perc"
+        run: hack/evidence-3699/phase.sh 3-fix-kv_cache_usage_perc kv_cache_usage_perc
+
+      - name: Cluster state on failure
+        if: failure()
+        run: |
+          kubectl get pods -A -o wide || true
+          kubectl describe pods -l model.aibrix.ai/name=deepseek-r1-distill-llama-8b | tail -60 || true
+          kubectl logs -l model.aibrix.ai/name=deepseek-r1-distill-llama-8b --tail=80 || true
+          kubectl -n aibrix-system logs deploy/aibrix-controller-manager --tail=80 || true
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidence-3699
+          path: /tmp/evidence
